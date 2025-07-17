@@ -6,6 +6,8 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/select.h>
+#include <sys/time.h>
 #include <dirent.h>
 #include "queue.h"
 #include "threadpool.h"
@@ -13,16 +15,20 @@
 #include "file_ops.h"
 #include "utils.h"
 #include "task.h"
+#include "lock_manager.h"
+#include "shutdown.h"
 
 #define PORT 8080
 #define CLIENT_THREADS 4
 #define WORKER_THREADS 4
 #define MAX_BUFFER 4096
+#define LOCK_BUCKETS 128
 
 queue_t* client_queue;
 queue_t* task_queue;
 threadpool_t* client_pool;
 threadpool_t* worker_pool;
+lock_manager_t* lock_mgr;  // Global lock manager for per-user/per-file locking
 
 void send_response(int client_fd, const char* msg) {
     write(client_fd, msg, strlen(msg));
@@ -31,6 +37,27 @@ void send_response(int client_fd, const char* msg) {
 // Worker thread function - processes tasks from task queue
 void* worker_handler(void* arg) {
     task_t* task = (task_t*)arg;
+    
+    // Acquire per-user lock to serialize conflicting operations
+    char user_key[300];
+    snprintf(user_key, sizeof(user_key), "user:%s", task->username);
+    pthread_mutex_t* user_lock = lock_manager_acquire_mutex(lock_mgr, user_key);
+    pthread_mutex_lock(user_lock);
+    
+    // For file operations, also acquire per-file lock
+    char file_key[300];
+    pthread_rwlock_t* file_lock = NULL;
+    if (task->type != TASK_LIST && task->filename[0] != '\0') {
+        snprintf(file_key, sizeof(file_key), "file:%s", task->filename);
+        file_lock = lock_manager_acquire_rwlock(lock_mgr, file_key);
+        
+        // Write lock for upload/delete, read lock for download
+        if (task->type == TASK_DOWNLOAD) {
+            pthread_rwlock_rdlock(file_lock);
+        } else {
+            pthread_rwlock_wrlock(file_lock);
+        }
+    }
     
     switch (task->type) {
         case TASK_UPLOAD: {
@@ -102,6 +129,16 @@ void* worker_handler(void* arg) {
         }
     }
     
+    // Release locks
+    if (file_lock != NULL) {
+        pthread_rwlock_unlock(file_lock);
+        lock_manager_release(lock_mgr, file_key);
+    }
+    
+    pthread_mutex_unlock(user_lock);
+    lock_manager_release(lock_mgr, user_key);
+    
+    // Signal completion to client thread
     pthread_mutex_lock(&task->mutex);
     task->completed = true;
     pthread_cond_signal(&task->cond);
@@ -384,6 +421,16 @@ upload_cleanup:
 }
 
 int main() {
+    // Initialize shutdown handler
+    shutdown_init();
+    
+    // Create lock manager for per-user/per-file concurrency control
+    lock_mgr = lock_manager_create(LOCK_BUCKETS);
+    if (!lock_mgr) {
+        fprintf(stderr, "Failed to create lock manager\n");
+        return 1;
+    }
+    
     // Create queues
     client_queue = queue_create();
     task_queue = queue_create();
@@ -410,9 +457,22 @@ int main() {
     
     printf("Server listening on port %d...\n", PORT);
     printf("Client threads: %d, Worker threads: %d\n", CLIENT_THREADS, WORKER_THREADS);
+    printf("Press Ctrl+C for graceful shutdown\n");
 
-    // Main accept loop
-    while (1) {
+    // Main accept loop with shutdown support
+    while (!should_shutdown()) {
+        struct timeval tv = {1, 0};  // 1 second timeout
+        fd_set readfds;
+        FD_ZERO(&readfds);
+        FD_SET(server_fd, &readfds);
+        
+        int ready = select(server_fd + 1, &readfds, NULL, NULL, &tv);
+        if (ready < 0) {
+            if (should_shutdown()) break;
+            continue;
+        }
+        if (ready == 0) continue;  // Timeout
+        
         int* client_fd = malloc(sizeof(int));
         *client_fd = accept(server_fd, NULL, NULL);
         if (*client_fd < 0) {
@@ -423,12 +483,22 @@ int main() {
         queue_enqueue(client_queue, client_fd);
     }
 
-    // Cleanup (unreachable in this implementation)
+    // Graceful cleanup
+    printf("\nShutting down server...\n");
+    exit(0);
     close(server_fd);
+    
+    printf("Destroying thread pools...\n");
     threadpool_destroy(client_pool);
     threadpool_destroy(worker_pool);
+    
+    printf("Cleaning up queues...\n");
     queue_destroy(client_queue);
     queue_destroy(task_queue);
     
+    printf("Cleaning up lock manager...\n");
+    lock_manager_destroy(lock_mgr);
+    
+    printf("Server shutdown complete.\n");
     return 0;
 }
