@@ -1,0 +1,254 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <dirent.h>
+#include "queue.h"
+#include "threadpool.h"
+#include "user.h"
+#include "file_ops.h"
+#include "utils.h"
+
+#define PORT 8080
+#define CLIENT_THREADS 4
+#define WORKER_THREADS 4
+#define MAX_BUFFER 1024
+
+queue_t* client_queue;
+queue_t* task_queue;
+threadpool_t* client_pool;
+threadpool_t* worker_pool;
+
+void send_response(int client_fd, const char* msg) {
+    write(client_fd, msg, strlen(msg));
+}
+
+void* client_handler(void* arg) {
+    int client_fd = *(int*)arg;
+    free(arg);
+    
+    char buffer[MAX_BUFFER];
+    char username[64] = {0};
+    bool authenticated = false;
+    
+    send_response(client_fd, "Connected to file server. Commands: SIGNUP, LOGIN, UPLOAD, DOWNLOAD, DELETE, LIST, QUIT\n");
+    
+    while (1) {
+        int n = read(client_fd, buffer, sizeof(buffer) - 1);
+        if (n <= 0) break;
+        
+        buffer[n] = '\0';
+        
+        char* newline = strchr(buffer, '\n');
+        if (newline) *newline = '\0';
+        
+        char* cmd = strtok(buffer, " ");
+        if (!cmd) continue;
+        
+        if (strcmp(cmd, "QUIT") == 0) {
+            send_response(client_fd, "Goodbye!\n");
+            break;
+        }
+        else if (strcmp(cmd, "SIGNUP") == 0) {
+            char* user = strtok(NULL, " ");
+            char* pass = strtok(NULL, " ");
+            if (user && pass) {
+                if (user_signup(user, pass)) {
+                    send_response(client_fd, "OK: User created\n");
+                } else {
+                    send_response(client_fd, "ERROR: User already exists\n");
+                }
+            } else {
+                send_response(client_fd, "ERROR: Usage: SIGNUP username password\n");
+            }
+        }
+        else if (strcmp(cmd, "LOGIN") == 0) {
+            char* user = strtok(NULL, " ");
+            char* pass = strtok(NULL, " ");
+            if (user && pass) {
+                if (user_login(user, pass)) {
+                    strcpy(username, user);
+                    authenticated = true;
+                    char dir_path[256];
+                    snprintf(dir_path, sizeof(dir_path), "storage/%s", username);
+                    mkdir("storage", 0777);
+                    mkdir(dir_path, 0777);
+                    send_response(client_fd, "OK: Logged in\n");
+                } else {
+                    send_response(client_fd, "ERROR: Invalid credentials\n");
+                }
+            } else {
+                send_response(client_fd, "ERROR: Usage: LOGIN username password\n");
+            }
+        }
+        else if (strcmp(cmd, "LIST") == 0) {
+            if (!authenticated) {
+                send_response(client_fd, "ERROR: Not logged in\n");
+                continue;
+            }
+            
+            char dir_path[256];
+            snprintf(dir_path, sizeof(dir_path), "storage/%s", username);
+            DIR* dir = opendir(dir_path);
+            if (!dir) {
+                send_response(client_fd, "OK: 0 files\n");
+                continue;
+            }
+            
+            int count = 0;
+            struct dirent* entry;
+            while ((entry = readdir(dir))) {
+                if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0) {
+                    count++;
+                }
+            }
+            closedir(dir);
+            
+            char response[1024];
+            snprintf(response, sizeof(response), "OK: %d files\n", count);
+            send_response(client_fd, response);
+            
+            if (count > 0) {
+                dir = opendir(dir_path);
+                while ((entry = readdir(dir))) {
+                    if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0) {
+                        snprintf(response, sizeof(response), "%s\n", entry->d_name);
+                        send_response(client_fd, response);
+                    }
+                }
+                closedir(dir);
+            }
+        }
+        else if (strcmp(cmd, "UPLOAD") == 0) {
+            if (!authenticated) {
+                send_response(client_fd, "ERROR: Not logged in\n");
+                continue;
+            }
+            
+            char* filename = strtok(NULL, " ");
+            if (!filename) {
+                send_response(client_fd, "ERROR: Usage: UPLOAD filename\n");
+                continue;
+            }
+            
+            char filepath[256];
+            snprintf(filepath, sizeof(filepath), "storage/%s/%s", username, filename);
+            FILE* f = fopen(filepath, "w");
+            if (f) {
+                fclose(f);
+                send_response(client_fd, "OK: File uploaded\n");
+            } else {
+                send_response(client_fd, "ERROR: Could not upload file\n");
+            }
+        }
+else if (strcmp(cmd, "DOWNLOAD") == 0) {
+    if (!authenticated) {
+        send_response(client_fd, "ERROR: Not logged in\n");
+        continue;
+    }
+    
+    char* filename = strtok(NULL, " ");
+    if (!filename) {
+        send_response(client_fd, "ERROR: Usage: DOWNLOAD filename\n");
+        continue;
+    }
+    
+    char filepath[256];
+    snprintf(filepath, sizeof(filepath), "storage/%s/%s", username, filename);
+    FILE* f = fopen(filepath, "r");
+    if (f) {
+        // Get file size
+        fseek(f, 0, SEEK_END);
+        long size = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        
+        // Send file info
+        char response[1024];
+        snprintf(response, sizeof(response), "OK: File found, size: %ld bytes\n", size);
+        send_response(client_fd, response);
+        
+        // Send file content
+        char buffer[1024];
+        size_t bytes_read;
+        while ((bytes_read = fread(buffer, 1, sizeof(buffer), f)) > 0) {
+            write(client_fd, buffer, bytes_read);
+        }
+        fclose(f);
+        
+        // Send end marker
+        send_response(client_fd, "\n---END OF FILE---\n");
+    } else {
+        send_response(client_fd, "ERROR: File not found\n");
+    }
+}
+        else if (strcmp(cmd, "DELETE") == 0) {
+            if (!authenticated) {
+                send_response(client_fd, "ERROR: Not logged in\n");
+                continue;
+            }
+            
+            char* filename = strtok(NULL, " ");
+            if (!filename) {
+                send_response(client_fd, "ERROR: Usage: DELETE filename\n");
+                continue;
+            }
+            
+            char filepath[256];
+            snprintf(filepath, sizeof(filepath), "storage/%s/%s", username, filename);
+            printf("Deleting file: %s\n", filepath); // Debug print
+            if (remove(filepath) == 0) {
+                send_response(client_fd, "OK: File deleted\n");
+            } else {
+                send_response(client_fd, "ERROR: Could not delete file\n");
+            }
+        }
+        else {
+            send_response(client_fd, "ERROR: Unknown command\n");
+        }
+    }
+    
+    close(client_fd);
+    return NULL;
+}
+
+void* worker_handler(void* arg) {
+    return NULL;
+}
+
+int main() {
+    client_queue = queue_create();
+    task_queue = queue_create();
+    client_pool = threadpool_create(CLIENT_THREADS, client_handler, client_queue);
+    worker_pool = threadpool_create(WORKER_THREADS, worker_handler, task_queue);
+
+    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (server_fd < 0) die("socket");
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(PORT);
+    if (bind(server_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) die("bind");
+    if (listen(server_fd, 16) < 0) die("listen");
+    printf("Server listening on port %d...\n", PORT);
+
+    while (1) {
+        int* client_fd = malloc(sizeof(int));
+        *client_fd = accept(server_fd, NULL, NULL);
+        if (*client_fd < 0) {
+            free(client_fd);
+            continue;
+        }
+        queue_enqueue(client_queue, client_fd);
+    }
+
+    close(server_fd);
+    threadpool_destroy(client_pool);
+    threadpool_destroy(worker_pool);
+    queue_destroy(client_queue);
+    queue_destroy(task_queue);
+    return 0;
+}
