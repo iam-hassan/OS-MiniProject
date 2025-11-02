@@ -1,0 +1,51 @@
+# Ignore build artifacts
+server
+client
+*.o
+*.out
+*.log
+*.swp
+*.swo
+*.tmp
+
+# Ignore test scripts and logs
+test_phase2_concurrency.sh
+run_phase2_tests.sh
+test_valgrind.sh
+demo_phase2.sh
+demo_phase2.ps1
+valgrind_memcheck_detailed.log
+valgrind_helgrind_detailed.log
+
+# Ignore user/test data
+*.txt
+*.csv
+*.dat
+*.db
+*.pid
+*.sock
+*.core
+
+# Ignore storage/test and storage/*/downloaded
+storage/*/downloaded/
+storage/testuser/
+
+# Ignore editor/OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+__pycache__/
+
+# Ignore documentation not required for submission
+PHASE2_DESIGN_REPORT.md
+README_PHASE2.md
+TESTING_GUIDE.md
+PHASE2_SUMMARY.md
+QUICK_REFERENCE.txt
+
+# Allow only source and config files
+!src/
+!storage/
+!Makefile
+!README.md
